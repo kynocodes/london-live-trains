@@ -197,7 +197,7 @@ const Engine = (() => {
   }
 
   // Lines whose feed names each train.
-  function fromVehicles(arr, now) {
+  function vehicles(arr) {
     const g = {};
     for (const a of arr) { if (!a.veh || !S[a.s] || !L[a.line]) continue; (g[a.line + '|' + a.veh + '|' + (a.dest || a.to)] = g[a.line + '|' + a.veh + '|' + (a.dest || a.to)] || []).push(a); }
     const list = [], samples = {};
@@ -207,8 +207,9 @@ const Engine = (() => {
       for (let i = 1; i < v.length; i++) { const d = (v[i].t - v[i - 1].t) / 1000; if (d > 30 && d < 900) (samples[v[i].line + v[i - 1].s + v[i].s] = samples[v[i].line + v[i - 1].s + v[i].s] || []).push(d); }
     }
     for (const k in samples) seg[k] = med(samples[k]);
-    return list.map(([k, v]) => ({ id: k, line: v[0].line, dest: v[0].dest, to: v[0].to, loc: v[0].loc, plat: v[0].plat, stops: v.map(x => ({ s: x.s, t: x.t, plat: x.plat })), prev: before(v[0].line, v, v[0].dest, v[0].loc) })).filter(t => started(t, now));
+    return list.map(([k, v]) => ({ id: k, line: v[0].line, dest: v[0].dest, to: v[0].to, loc: v[0].loc, plat: v[0].plat, stops: v.map(x => ({ s: x.s, t: x.t, plat: x.plat })), prev: before(v[0].line, v, v[0].dest, v[0].loc) }));
   }
+  const fromVehicles = (arr, now) => vehicles(arr).filter(t => started(t, now));
 
   // Lines whose feed lists calls but not trains (DLR, Thameslink): join the calls up into trains.
   // Every plausible pair of calls is scored on running time, then the best pairs are taken first.
@@ -273,7 +274,7 @@ const Engine = (() => {
     return i >= 0 && j > i ? { t, a: t.stops[i], b: t.stops[j], n: j - i } : null;
   }).filter(Boolean).sort((x, y) => x.a.k - y.a.k);
 
-  return { init, fromVehicles, fromCalls, chains, between, at, directs, dist };
+  return { init, vehicles, fromVehicles, fromCalls, chains, between, at, directs, dist };
 })();
 if (typeof module !== 'undefined') module.exports = Engine;
 </script>
@@ -327,7 +328,7 @@ const lateBy = (sched, real) => sched && real ? Math.max(0, Math.floor(real / 6e
 // ---- saved choices
 const load = (k, d) => { try { return JSON.parse(localStorage.getItem('llt-' + k)) ?? d; } catch { return d; } };
 const save = (k, v) => { try { localStorage.setItem('llt-' + k, JSON.stringify(v)); } catch {} };
-const st = { tab: 'board', st: load('station', 'HUBKGX'), from: load('from', { g: 'HUBKGX' }), to: load('to', { g: '940GZZLUOXC' }), when: 'now', time: '', off: new Set(load('off', [])), sel: null, follow: false, open: {}, filter: 'all', mode: 'transit', tt: load('tomtom', ''), me: null, plan: null, gopen: null, jopen: null };
+const st = { tab: 'board', st: load('station', 'HUBKGX'), from: load('from', { g: 'HUBKGX' }), to: load('to', { g: '940GZZLUOXC' }), when: 'now', time: '', off: new Set(load('off', [])), sel: null, follow: false, open: {}, filter: 'all', cache: {}, mode: 'transit', tt: load('tomtom', ''), me: null, plan: null, gopen: null, jopen: null };
 if (!G[st.st]) st.st = 'HUBKGX';
 // A link ending in #station-name opens on that station and remembers it.
 { const slug = x => x.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''), h = decodeURIComponent(location.hash.slice(1)), g = h && GL.find(g => slug(g.name) === h);
@@ -336,7 +337,7 @@ if (!G[st.st]) st.st = 'HUBKGX';
 // ---- data
 let mode = 'live', rec = null, recStart = 0, err = '', lastOk = 0, pause = 0;
 const feed = { tube: [], rail: [], quick: [] }, got = {}, busLive = {}, boards = {}, fresh = {}, status = {}, sent = [], gone = {};
-let trains = [], tlChains = [];
+let trains = [], tlChains = [], fleet = [];
 for (const c of load('gone', [])) if (c && c.k > Date.now() - 36e5) gone[c.s + c.dest + c.k] = c;
 const idLines = {}; for (const l in NET.L) NET.L[l].flat().forEach(i => (idLines[i] = idLines[i] || new Set()).add(l));
 const now = () => mode === 'rec' ? rec.at + (Date.now() - recStart) % 720000 : Date.now();
@@ -345,6 +346,7 @@ const API = 'https://api.tfl.gov.uk';
 const spare = () => { const t = Date.now() - 60000; while (sent.length && sent[0] < t) sent.shift(); return 46 - sent.length; };
 async function get(path) {
   if (Date.now() < pause) throw new Error('TfL asked us to slow down');
+  for (let i = 0; spare() < 1 && i < 40; i++) await new Promise(r => setTimeout(r, 500));
   sent.push(Date.now());
   const r = await fetch(API + path);
   if (r.status === 429) { pause = Date.now() + 60000; throw new Error('Too many requests. Waiting a minute'); }
@@ -376,6 +378,7 @@ function rebuild() {
   const calls = Object.values(boards).filter(b => mode === 'rec' || Date.now() - b.at < 3e5).flatMap(b => b.calls);
   tlChains = Engine.chains('thameslink', [...calls, ...Object.values(gone)]);
   const live = calls.filter(c => c.t && c.status !== 'Cancelled');
+  fleet = Engine.vehicles(a.filter(x => x.line !== 'dlr'));
   trains = [...Engine.fromVehicles(a.filter(x => x.line !== 'dlr'), n), ...Engine.fromCalls('dlr', a.filter(x => x.line === 'dlr'), n), ...(isOn('thameslink') ? Engine.fromCalls('thameslink', live, n) : [])];
 }
 
@@ -392,7 +395,7 @@ async function poll() {
   if (isOn('thameslink')) go('tl', 5000, async () => {
     const here = G[st.st].ids.filter(i => TL.has(i)), age = i => t - ((boards[i] || {}).at || 0);
     const want = [...new Set([...here, ...Map_.near()])].filter(i => age(i) > (here.includes(i) ? 25000 : 50000)).sort((a, b) => here.includes(b) - here.includes(a) || age(b) - age(a));
-    const n = Math.max(0, Math.min(firstTL ? 24 : want.some(i => !boards[i]) ? 4 : 2, spare() - 8)); if (firstTL) due.tl = t + 30000; firstTL = false;
+    const n = Math.max(0, Math.min(firstTL ? 14 : want.some(i => !boards[i]) ? 4 : 2, spare() - 8)); if (firstTL) due.tl = t + 30000; firstTL = false;
     if (!n || !want.length) return;
     await Promise.any(want.slice(0, n).map(i => getBoard(i).then(bump))).catch(e => { throw e.errors ? e.errors[0] : e; });
   });
@@ -495,12 +498,12 @@ function planView() {
   const md = st.mode;
   let h = `<section class="card od" style="margin-top:0;overflow:visible">${pick('from', 'From', placeName(st.from), I.from)}${pick('to', 'To', placeName(st.to), I.to)}<button data-act="swap" aria-label="Swap start and end">${I.swap}</button></section>
 <div class="modes">${[['transit', 'Transit', I.train], ['cycle', 'Cycle', I.bike], ['drive', 'Drive', I.car]].map(([k, v, i]) => `<button data-mode="${k}" aria-pressed="${md === k}">${i}${v}</button>`).join('')}</div>
-<div class="row" style="margin-top:10px">${md === 'transit' ? `<select id="when" class="f" aria-label="When"><option value="now">Leave now</option><option value="Departing">Leave at</option><option value="Arriving">Arrive by</option></select><input id="time" type="time" class="f" aria-label="Time" value="${esc(st.time)}" ${st.when === 'now' ? 'hidden' : ''}>` : ''}<button class="btn" style="flex:1" data-act="go">${st.busy === 'go' ? 'Finding' : 'Show routes'}</button></div>`;
+<div class="row" style="margin-top:10px">${md === 'transit' ? `<select id="when" class="f" aria-label="When"><option value="now">Leave now</option><option value="Departing">Leave at</option><option value="Arriving">Arrive by</option></select><input id="time" type="time" class="f" aria-label="Time" value="${esc(st.time)}" ${st.when === 'now' ? 'hidden' : ''}>` : ''}<button class="btn" style="flex:1" data-act="go">${st.busy === 'go' || (st.plan && st.plan.loading) ? 'Finding' : md === 'transit' && st.plan && st.plan.mode === md ? 'Refresh' : 'Show routes'}</button></div>`;
   if (mode === 'live' && navigator.geolocation) h += `<div class="chips" style="margin-top:10px"><button data-loc="from">${I.me}From my location</button></div>`;
   if (md === 'drive' && mode === 'live') h += st.tt ? `<p class="sub" style="margin:10px 2px 0">Live traffic is on. <button class="more" style="width:auto;border:0;padding:0;min-height:0" data-act="ttoff">Remove key</button></p>` : `<section class="card" style="padding:12px 14px"><b>Add live traffic times</b><p class="sub" style="margin:4px 0 10px">Paste a free TomTom key (developer.tomtom.com, no card needed). It stays on this device.</p><div class="row"><input id="ttkey" class="f" style="flex:1" aria-label="TomTom key" autocomplete="off"><button class="btn q" data-act="tt">Save</button></div></section>`;
-  const p = st.plan; if (!p || p.mode !== md) return h;
+  const p = st.plan; if (!p || p.mode !== md) return h + (st.busy ? `<p class="row sub" style="margin:16px 2px"><span class="spin"></span>Finding routes</p>` : '');
   if (p.err) h += `<p class="late" style="margin:14px 2px 0">${esc(p.err)}</p>`;
-  if (!p.list.length) return h + (st.busy ? `<p class="row sub" style="margin:16px 2px"><span class="spin"></span>Finding routes</p>` : '');
+  if (!p.list.length) return h + (st.busy || p.loading ? `<p class="row sub" style="margin:16px 2px"><span class="spin"></span>Finding routes</p>` : '');
   const n = now(), dur = j => Math.round((j.arr - j.dep) / 6e4);
   if (md !== 'transit') return h + p.list.map(j => `<section class="card"><button class="rh" data-j="${esc(j.id)}" aria-pressed="${j.id === st.jopen}">
 <span class="seq">${md === 'cycle' ? I.bike : I.car}<span>${esc(j.label ? j.label : j.via ? 'Via ' + j.via : md === 'cycle' ? 'Cycle all the way' : 'Drive')}</span></span>
@@ -528,7 +531,7 @@ ${trouble.map(l => `<div class="warn">${I.warn}<span>${esc(LN[l].name)}: ${esc(b
 ${open ? `<div class="all"><p>${g.past.length ? 'Just left, and coming up' : g.up.length === 1 ? 'One departure found' : 'All ' + g.up.length + ' departures'}</p>${g.past.map(j => row(j, sel, 1)).join('')}${g.up.map(j => row(j, sel)).join('')}</div>
 <ol class="legs">${sel.legs.map(l => `<li><span class="num">${hm(l.dep)}</span><i style="${col(l.line)}"></i><span><b>${esc(l.text)}</b><br><span class="sub">${esc(l.from)} to ${esc(l.to)}, ${l.dur} min</span>${l.mode === 'bus' && busAt(l) ? `<br><span style="font-size:14px">${busAt(l)}</span>` : ''}</span></li>`).join('')}<li><span class="num">${hm(sel.arr)}</span><span></span><b>Arrive</b></li></ol>` : ''}</section>`;
   }).join('');
-  if (st.busy) h += `<p class="row sub" style="margin:14px 2px 0"><span class="spin"></span>Finding more routes</p>`;
+  if (st.busy || p.loading) h += `<p class="row sub" style="margin:14px 2px 0"><span class="spin"></span>Finding more routes</p>`;
   else if (mode === 'live') h += `<button class="btn q w" data-act="later">Show later trains</button>`;
   return h + `<p class="foot">Checked at ${hm(p.at)}. Times marked live come from station boards. The rest are from TfL’s planner, which knows about some delays. Trains that already left show their live arrival time while they are still running.</p>`;
 }
@@ -548,10 +551,9 @@ function directTrains(from, by) {
     return { id: 'd' + a.k + tr.dest, sig: 'Thameslink', live: true, sdep: a.k, late: lateBy(a.k, a.dep), towards: nm(tr.dest), plat: a.plat, dep: a.dep, arr: b.t, legs: [{ mode: 'national-rail', line: 'thameslink', name: 'Thameslink', dep: a.dep, arr: b.t, dur: Math.round((b.t - a.dep) / 6e4), from: nm(a.s), to: nm(b.s), text: 'Thameslink towards ' + nm(tr.dest), path: way.map(i => [S[i][1], S[i][2]]) }] };
   });
 }
-// Cycling comes from TfL's planner. Driving comes from OpenStreetMap's router, with TfL's live road status on top.
-async function otherRoutes(md) {
-  st.busy = 'go'; st.plan = null; st.route = null; st.gopen = st.jopen = null; keep(); draw();
-  let list = [], e = '', warn = '';
+// Cycling comes from TfL's planner. Driving comes from TomTom when a key is saved, otherwise OpenStreetMap's router with TfL's live road status.
+async function calcOther(md) {
+  let list = [], e = '', warn = ''; const key = planKey(), from = placeName(st.from), to = placeName(st.to);
   try {
     if (mode === 'rec') throw new Error('Cycling and driving need the live version of this page.');
     const a = xy(st.from), b = xy(st.to), n = now();
@@ -561,20 +563,28 @@ async function otherRoutes(md) {
       let tom = null;
       if (st.tt) try { const r = await fetch(`https://api.tomtom.com/routing/1/calculateRoute/${a[0]},${a[1]}:${b[0]},${b[1]}/json?key=${encodeURIComponent(st.tt)}&traffic=true&travelMode=car&maxAlternatives=2&computeTravelTimeFor=all`); if (!r.ok) throw 0; tom = (await r.json()).routes || []; } catch { tom = null; warn = 'TomTom didn’t accept the traffic key, so these are clear-road times.'; }
       if (tom && tom.length) list = tom.map((r, i) => { const m = r.summary, sec = m.travelTimeInSeconds, free = m.noTrafficTravelTimeInSeconds || sec - (m.trafficDelayInSeconds || 0);
-        return { id: 'drive' + i, sig: 'Drive', label: i ? 'Another way' : 'Fastest right now', dep: n, arr: n + sec * 1000, km: m.lengthInMeters / 1000, traffic: { delay: Math.max(0, Math.round((sec - free) / 60)) }, legs: [{ mode: 'drive', line: '', name: 'Drive', dep: n, arr: n + sec * 1000, dur: Math.round(sec / 60), from: placeName(st.from), to: placeName(st.to), text: 'Drive', path: r.legs.flatMap(l => l.points.map(p => [p.latitude, p.longitude])) }] }; });
+        return { id: 'drive' + i, sig: 'Drive', label: i ? 'Another way' : 'Fastest right now', dep: n, arr: n + sec * 1000, km: m.lengthInMeters / 1000, traffic: { delay: Math.max(0, Math.round((sec - free) / 60)) }, legs: [{ mode: 'drive', line: '', name: 'Drive', dep: n, arr: n + sec * 1000, dur: Math.round(sec / 60), from, to, text: 'Drive', path: r.legs.flatMap(l => l.points.map(p => [p.latitude, p.longitude])) }] }; });
       else {
-      const [o, roads] = await Promise.all([fetch(`https://router.project-osrm.org/route/v1/driving/${a[1]},${a[0]};${b[1]},${b[0]}?alternatives=true&steps=true&overview=full&geometries=geojson`).then(r => r.json()), get('/Road').catch(() => [])]);
-      if (o.code !== 'Ok') throw new Error('No driving route found between those places.');
-      list = o.routes.map((r, i) => {
-        const names = ' ' + r.legs.flatMap(l => l.steps.map(s => (s.ref || '') + ' ' + (s.name || ''))).join(' ').toUpperCase() + ' ', via = r.legs.map(l => l.summary).filter(Boolean).join(', ');
-        const rd = roads.filter(x => { const k = ((x.displayName.match(/A\d+/) || [x.displayName])[0]).toUpperCase(); return new RegExp('[^A-Z0-9]' + k.replace(/[^A-Z0-9 ]/g, '') + '[^0-9]').test(names); }).map(x => ({ name: x.displayName, d: x.statusSeverityDescription, bad: x.statusSeverity !== 'Good' }));
-        return { id: 'drive' + i, sig: 'Drive', via, dep: n, arr: n + r.duration * 1000, km: r.distance / 1000, roads: rd, legs: [{ mode: 'drive', line: '', name: 'Drive', dep: n, arr: n + r.duration * 1000, dur: Math.round(r.duration / 60), from: placeName(st.from), to: placeName(st.to), text: 'Drive' + (via ? ' via ' + via : ''), path: r.geometry.coordinates.map(c => [c[1], c[0]]) }] };
-      }); }
+        const [o, roads] = await Promise.all([fetch(`https://router.project-osrm.org/route/v1/driving/${a[1]},${a[0]};${b[1]},${b[0]}?alternatives=true&steps=true&overview=full&geometries=geojson`).then(r => r.json()), get('/Road').catch(() => [])]);
+        if (o.code !== 'Ok') throw new Error('No driving route found between those places.');
+        list = o.routes.map((r, i) => {
+          const names = ' ' + r.legs.flatMap(l => l.steps.map(s => (s.ref || '') + ' ' + (s.name || ''))).join(' ').toUpperCase() + ' ', via = r.legs.map(l => l.summary).filter(Boolean).join(', ');
+          const rd = roads.filter(x => { const k = ((x.displayName.match(/A\d+/) || [x.displayName])[0]).toUpperCase(); return new RegExp('[^A-Z0-9]' + k.replace(/[^A-Z0-9 ]/g, '') + '[^0-9]').test(names); }).map(x => ({ name: x.displayName, d: x.statusSeverityDescription, bad: x.statusSeverity !== 'Good' }));
+          return { id: 'drive' + i, sig: 'Drive', via, dep: n, arr: n + r.duration * 1000, km: r.distance / 1000, roads: rd, legs: [{ mode: 'drive', line: '', name: 'Drive', dep: n, arr: n + r.duration * 1000, dur: Math.round(r.duration / 60), from, to, text: 'Drive' + (via ? ' via ' + via : ''), path: r.geometry.coordinates.map(c => [c[1], c[0]]) }] };
+        });
+      }
     }
   } catch (x) { e = x.status ? 'TfL couldn’t plan that. Try a different start or end.' : x.message === 'Failed to fetch' ? 'The route service didn’t answer. Try again.' : x.message; }
-  st.plan = { mode: md, list, traffic: list.some(j => j.traffic), err: e || warn || (list.length ? '' : 'No route found.'), at: now() }; st.busy = false; draw();
-  if (list[0]) showRoute(list[0], true);
+  return { mode: md, key, made: Date.now(), list, traffic: list.some(j => j.traffic), err: e || warn || (list.length ? '' : 'No route found.'), at: now() };
 }
+async function otherRoutes(md) {
+  st.busy = 'go'; st.plan = null; st.route = null; st.gopen = st.jopen = null; keep(); draw();
+  const p = await (warming[md + planKey()] || calcOther(md)); st.cache[md] = p; st.busy = false;
+  if (st.mode !== md || p.key !== planKey()) return; st.plan = p; draw(); if (p.list[0]) showRoute(p.list[0], true);
+}
+// Work the other modes out in the background, so switching to them is instant.
+const warming = {}, planKey = () => code(st.from) + '|' + code(st.to), freshPlan = md => { const c = st.cache[md]; return c && c.key === planKey() && Date.now() - c.made < 18e4 ? c : null; };
+function warm() { if (mode !== 'live') return; for (const md of ['cycle', 'drive']) { const k = md + planKey(); if (!freshPlan(md) && !warming[k] && spare() > 14) warming[k] = calcOther(md).then(p => { delete warming[k]; if (p.key === planKey()) st.cache[md] = p; return p; }); } }
 const code = p => p.g ? G[p.g].ics || p.g : p.lat ? p.lat.toFixed(5) + ',' + p.lon.toFixed(5) : p.text;
 const keep = () => { if (!st.from.me) save('from', st.from); if (!st.to.me) save('to', st.to); };
 const stamp = (T, is) => { const w = new Date(wall(T)).toISOString(); return '&date=' + w.slice(0, 10).replace(/-/g, '') + '&time=' + w.slice(11, 16).replace(':', '') + '&timeIs=' + is; };
@@ -591,10 +601,11 @@ function ensureBus(l) {
 const soft = () => { const a = document.activeElement; if (a && $('#body').contains(a) && /INPUT|SELECT/.test(a.tagName)) return; if (st.tab === 'plan' && !st.sel) refresh(true); };
 function paintPlan(plan) {
   if (st.plan !== plan) return;
-  const n = now(), d = plan.noDirect ? [] : directTrains(plan.start, plan.by), seen = new Set(), list = [...d];
+  const n = now(), d = plan.noDirect ? [] : [...directTrains(plan.start, plan.by), ...(plan.by ? [] : liveDirects(Math.max(plan.start, n)))], seen = new Set(), list = [...d];
   for (const j of plan.planned) {
     if (seen.has(j.id)) continue; seen.add(j.id);
-    if (j.sig === 'Thameslink' && d.some(x => Math.abs(x.dep - j.dep) < 18e4)) continue;
+    const r1 = j.legs.find(l => l.mode !== 'walking');
+    if (r1 && d.some(x => x.sig === j.sig && Math.abs(x.dep - r1.dep) < 15e4)) continue;
     if (j.sig === 'Thameslink' && j.dep < n) trace(j);
     list.push(j);
   }
@@ -603,22 +614,34 @@ function paintPlan(plan) {
   Object.values(firsts).slice(0, 6).forEach(ensureBus);
   plan.list = list; plan.at = n; soft();
 }
-async function findRoutes(later) {
+function liveDirects(from) {
+  if (!st.from.g || !st.to.g) return []; const f = G[st.from.g].ids, t = G[st.to.g].ids, out = [], used = new Set();
+  for (const v of fleet) {
+    const i = v.stops.findIndex(s => f.includes(s.s)), j = i < 0 ? -1 : v.stops.findIndex((s, n) => n > i && t.includes(s.s)); if (j < 0) continue;
+    const a = v.stops[i], b = v.stops[j], k = v.line + Math.round(a.t / 6e4); if (a.t < from - 3e4 || b.t - a.t > 9e6 || used.has(k)) continue; used.add(k);
+    const name = LN[v.line].name, way = Engine.between(v.line, a.s, b.s) || [a.s, b.s], towards = nm(v.dest) || v.to || '';
+    out.push({ id: 'v' + v.id, sig: name, live: true, late: 0, sdep: 0, towards, plat: (a.plat || '').split(' - ').pop(), dep: a.t, arr: b.t, legs: [{ mode: 'tube', line: v.line, name, dep: a.t, arr: b.t, dur: Math.round((b.t - a.t) / 6e4), from: nm(a.s), to: nm(b.s), text: name + (towards ? ' towards ' + towards : ''), path: way.map(x => [S[x][1], S[x][2]]) }] });
+  }
+  return out;
+}
+async function findRoutes(later, quiet) {
   if (st.mode !== 'transit') return otherRoutes(st.mode);
-  const old = later && st.plan && st.plan.mode === 'transit' ? st.plan : null; if (!old) { st.route = null; st.gopen = st.jopen = null; }
+  const prev = st.cache.transit, old = later && st.plan && st.plan.mode === 'transit' ? st.plan : null; if (!old && !quiet) { st.route = null; st.gopen = st.jopen = null; }
   keep();
   const base = '/Journey/JourneyResults/' + encodeURIComponent(code(st.from)) + '/to/' + encodeURIComponent(code(st.to)) + '?';
   const day = new Date(wall(now())).toISOString().slice(0, 10);
   let T = 0, is = 'Departing';
   if (old) T = old.next; else if (st.when !== 'now' && st.time) { T = local(day + 'T' + st.time + ':00'); is = st.when; }
-  const w = T ? stamp(T, is) : '';
-  const asks = ['nationalSearch=true', 'mode=tube,bus,overground,elizabeth-line,dlr,walking', 'mode=bus,walking', 'journeyPreference=leastinterchange'].slice(0, old ? 2 : 4).map(q => base + q + w);
+  const w = T ? stamp(T, is) : '', key = planKey() + '|' + (T && !old ? is + T : '');
+  // The main answer first; the tube-only, bus-only and fewest-changes answers fill in behind it.
+  const asks = ['nationalSearch=true', 'mode=tube,bus,overground,elizabeth-line,dlr,walking', 'mode=bus,walking', 'journeyPreference=leastinterchange'].slice(0, old || quiet ? 2 : 4).map(q => base + q + w);
   if (!old && !T && mode === 'live') asks.push(base + 'nationalSearch=true' + stamp(now() - 30 * 6e4, 'Departing')); // what left in the last half hour
-  const plan = old || { mode: 'transit', list: [], planned: [], err: '', at: now(), start: T ? (is === 'Departing' ? T : now()) : now() - 30 * 6e4, by: is === 'Arriving' ? T : 0, next: 0 };
-  plan.err = ''; st.plan = plan; st.busy = later ? 'later' : 'go';
+  // A repeat of the same search starts from the last answers, so the list never empties while it refreshes.
+  const plan = old || { mode: 'transit', key, made: Date.now(), list: [], planned: prev && prev.key === key ? prev.planned.filter(j => j.arr > now() - 30 * 6e4) : [], err: '', at: now(), start: T ? (is === 'Departing' ? T : now()) : now() - 30 * 6e4, by: is === 'Arriving' ? T : 0, next: 0 };
+  plan.err = ''; plan.loading = (plan.loading || 0) + 1; st.plan = st.cache.transit = plan;
   let e = '', gotN = 0, fails = 0, first;
   const add = js => { gotN += js.length; plan.planned.push(...js.map(journey)); paintPlan(plan); };
-  paintPlan(plan); draw();
+  paintPlan(plan); if (!quiet) draw();
   if (mode === 'rec') {
     const same = false; let res = [];
     if (canLink() && st.linkPlan) { plan.noDirect = true; const r = await Promise.allSettled(asks.slice(0, 3).map(linked)); res = r.filter(x => x.value).map(x => x.value.journeys || []); if (!res.length) e = r[0].reason.message || 'Firecrawl couldn’t fetch the routes.'; }
@@ -628,16 +651,23 @@ async function findRoutes(later) {
     const jobs = asks.map(u => get(u).then(r => add(r.journeys || []), x => { fails++; first = first || x; }));
     if (!old && st.from.g && st.to.g) {
       const f = G[st.from.g].ids.find(i => TL.has(i)), t = G[st.to.g].ids.find(i => TL.has(i)), way = f && t && Engine.between('thameslink', f, t);
-      if (way) way.filter(i => !boards[i] || Date.now() - boards[i].at > 90000).slice(0, Math.max(0, spare() - 12)).forEach(i => jobs.push(getBoard(i).then(bump, () => {})));
+      if (way) way.filter(i => !boards[i] || Date.now() - boards[i].at > 90000).slice(0, Math.max(0, spare() - 14)).forEach(i => jobs.push(getBoard(i).then(bump, () => {})));
     }
     await Promise.allSettled(jobs); rebuild();
     if (fails === asks.length) e = first.status === 404 || first.status === 300 ? 'TfL doesn’t recognise one of those places. Try a station, an address from the list, or a full postcode.' : 'TfL didn’t answer: ' + first.message + '. Try again.';
   }
-  if (st.plan !== plan) return;
   const last = Math.max(0, ...plan.planned.map(j => j.dep));
   plan.next = gotN && last > (T || 0) - 6e4 ? last + 6e4 : Math.max(T || 0, now()) + 30 * 6e4;
-  st.busy = false; st.linkPlan = false; paintPlan(plan);
-  plan.err = e && !plan.list.length ? e : !plan.list.length ? 'No routes found.' : ''; draw();
+  plan.loading--; plan.made = Date.now(); st.linkPlan = false;
+  if (st.plan !== plan) return;
+  paintPlan(plan); plan.err = e && !plan.list.length ? e : !plan.list.length ? 'No routes found.' : ''; soft();
+}
+// Opening Routes, or changing either end, searches straight away. Fresh answers are reused.
+function autoRoutes(quiet) {
+  const c = st.mode === 'transit' ? (st.cache.transit && st.cache.transit.key === planKey() + '|' && Date.now() - st.cache.transit.made < 9e4 ? st.cache.transit : null) : freshPlan(st.mode);
+  if (c) { st.plan = c; if (!quiet) { draw(); if (st.mode !== 'transit' && c.list[0]) showRoute(c.list[0], true); } }
+  else if (st.when === 'now' || st.mode !== 'transit') { if (st.mode === 'transit') findRoutes(false, quiet); else if (!quiet) findRoutes(); }
+  if (!quiet) warm();
 }
 
 // ---- lines
@@ -678,7 +708,7 @@ $('#grab').addEventListener('pointerdown', e => { dy = [e.clientY, panel.offsetH
 $('#grab').addEventListener('pointermove', e => { if (!dy) return; moved = Math.max(moved, Math.abs(e.clientY - dy[0])); panel.style.height = Math.min(innerHeight * .92, Math.max(120, dy[1] + dy[0] - e.clientY)) + 'px'; });
 $('#grab').addEventListener('pointerup', () => { if (!dy) return; dy = null; panel.classList.remove('drag'); if (moved > 6) { const h = panel.offsetHeight / innerHeight; setH(h < .33 ? 'peek' : h < .7 ? 'half' : 'full'); } });
 $('#grab').addEventListener('click', () => { if (moved > 6) { moved = 0; return; } setH({ peek: 'half', half: 'full', full: 'peek' }[panel.dataset.h || 'half']); });
-$('#tabs').addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; st.tab = b.dataset.tab; st.sel = null; st.follow = false; if (st.tab !== 'plan') { st.route = null; st.jopen = st.gopen = null; } if (panel.dataset.h === 'peek') setH('half'); draw(); $('#body').scrollTop = 0; Map_.draw(); });
+$('#tabs').addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; st.tab = b.dataset.tab; st.sel = null; st.follow = false; if (st.tab !== 'plan') { st.route = null; st.jopen = st.gopen = null; } if (panel.dataset.h === 'peek') setH('half'); draw(); if (st.tab === 'plan') autoRoutes(); $('#body').scrollTop = 0; Map_.draw(); });
 function openStation(g, move) { st.st = g; st.tab = 'board'; st.sel = null; st.open = {}; st.linkErr = ''; save('station', g); due.tl = 0; quick(g); draw(); $('#body').scrollTop = 0; if (move) Map_.go(G[g].lat, G[g].lon); poll(); Map_.draw(); }
 function openTrain(id) { st.sel = id; st.follow = false; if (panel.dataset.h === 'peek') setH('half'); draw(); $('#body').scrollTop = 0; const t = trains.find(x => x.id === id), p = t && Engine.at(t, now()); if (p) Map_.go(p.lat, p.lon); }
 function showRoute(j, fit) {
@@ -704,17 +734,17 @@ $('#body').addEventListener('click', async e => {
   if (d.filter) { st.filter = d.filter; return refresh(true); }
   if (d.g) { const open = st.gopen !== d.g; st.gopen = open ? d.g : null; const js = st.plan.list.filter(j => j.sig === d.g).sort((a, b) => a.dep - b.dep); return showRoute(open ? js.find(j => j.dep > now() - 3e4) || js[0] : null, true); }
   if (d.j) return showRoute(st.plan.list.find(x => x.id === d.j), st.plan.mode !== 'transit');
-  if (d.mode) { st.mode = d.mode; st.route = null; st.jopen = st.gopen = null; draw(); Map_.draw(); if (!st.plan || st.plan.mode !== d.mode) findRoutes(); return; }
+  if (d.mode) { st.mode = d.mode; st.route = null; st.jopen = st.gopen = null; st.plan = null; draw(); Map_.draw(); return autoRoutes(); }
   if (d.me !== undefined) return locate(b.closest('.pick').dataset.pick);
   if (d.loc) return locate(d.loc);
-  if (d.act === 'tt') { st.tt = $('#ttkey').value.trim(); save('tomtom', st.tt); st.plan = null; draw(); if (st.tt) findRoutes(); return; }
-  if (d.act === 'ttoff') { st.tt = ''; save('tomtom', ''); st.plan = null; return draw(); }
+  if (d.act === 'tt') { st.tt = $('#ttkey').value.trim(); save('tomtom', st.tt); st.plan = null; delete st.cache.drive; draw(); if (st.tt) findRoutes(); return; }
+  if (d.act === 'ttoff') { st.tt = ''; save('tomtom', ''); st.plan = null; delete st.cache.drive; draw(); return findRoutes(); }
   if (d.pickv !== undefined) return choose(b.closest('.pick').dataset.pick, d.pickv ? { g: d.pickv } : { text: d.text, lat: +d.lat, lon: +d.lon });
   if (d.act === 'back') { st.sel = null; st.follow = false; draw(); Map_.draw(); }
   if (d.act === 'follow') { st.follow = !st.follow; draw(); Map_.tick(); }
-  if (d.act === 'swap') { [st.from, st.to] = [st.to, st.from]; st.plan = null; st.route = null; draw(); Map_.draw(); }
-  if (d.act === 'go' && !st.busy) findRoutes();
-  if (d.act === 'later' && !st.busy) findRoutes(true);
+  if (d.act === 'swap') { [st.from, st.to] = [st.to, st.from]; st.plan = null; st.route = null; draw(); Map_.draw(); autoRoutes(); }
+  if (d.act === 'go' && !st.busy) { findRoutes(); warm(); }
+  if (d.act === 'later' && !st.busy && !st.plan.loading) findRoutes(true);
   if (d.act === 'linkplan' && !st.busy) { st.linkPlan = true; findRoutes(); }
   if (d.act === 'only') { st.off = new Set(LINES.map(l => l.id).filter(l => l !== 'thameslink')); lines(); }
   if (d.act === 'every') { st.off = new Set(); lines(); }
@@ -727,7 +757,7 @@ $('#body').addEventListener('click', async e => {
 });
 function lines() { save('off', [...st.off]); due.tube = due.rail = due.tl = 0; rebuild(); draw(); Map_.draw(); poll(); }
 $('#body').addEventListener('change', e => { const t = e.target; if (t.dataset.line) { t.checked ? st.off.delete(t.dataset.line) : st.off.add(t.dataset.line); save('off', [...st.off]); due.tube = due.rail = due.tl = 0; rebuild(); Map_.draw(); poll(); } if (t.id === 'when') { st.when = t.value; if (!st.time) st.time = hm(now()); draw(); } if (t.id === 'time') st.time = t.value; });
-function choose(id, v) { if (id === 'st') { if (v.g) openStation(v.g, true); return; } st[id] = v; st.plan = null; st.route = null; draw(); Map_.draw(); const c = xy(v); if (c && !v.g) Map_.go(c[0], c[1]); }
+function choose(id, v) { if (id === 'st') { if (v.g) openStation(v.g, true); return; } st[id] = v; st.plan = null; st.route = null; draw(); Map_.draw(); const c = xy(v); if (c && !v.g) Map_.go(c[0], c[1]); if (st.tab === 'plan') autoRoutes(); }
 const meRow = () => mode === 'live' && navigator.geolocation ? `<li><button data-me>${I.me}My location</button></li>` : '';
 let pq = 0;
 $('#body').addEventListener('focusin', e => { const p = e.target.closest('.pick'); if (p && e.target.tagName === 'INPUT') { e.target.select(); const ul = $('ul', p); if (p.dataset.pick !== 'st' && ul.hidden && meRow()) { ul.innerHTML = meRow(); ul.hidden = false; } if (panel.dataset.h !== 'full' && innerWidth < 900) setH('full'); } });
@@ -742,7 +772,7 @@ $('#body').addEventListener('input', e => {
     if (my !== pq) return;
     try { const r = await fetch('https://photon.komoot.io/api/?limit=5&lang=en&bbox=-0.75,51.2,0.55,51.95&q=' + encodeURIComponent(v)).then(r => r.json()); if (my !== pq || !ul.isConnected) return;
       ul.insertAdjacentHTML('beforeend', r.features.map(f => { const t = label(f.properties), c = f.geometry.coordinates; return t ? `<li><button data-pickv="" data-text="${esc(t)}" data-lat="${+c[1]}" data-lon="${+c[0]}">${I.to}<span>${esc(t)}</span></button></li>` : ''; }).join('')); ul.hidden = !ul.children.length; } catch {}
-  }, 350);
+  }, 180);
 });
 $('#body').addEventListener('keydown', e => { const p = e.target.closest('.pick'); if (!p) return; if (e.key === 'Enter' && e.target.tagName === 'INPUT') { e.preventDefault(); const b = $('ul:not([hidden]) button', p); b && b.click(); } if (e.key === 'Escape') $('ul', p).hidden = true; });
 document.addEventListener('pointerdown', e => $$('.pick').forEach(p => { if (!p.contains(e.target)) $('ul', p).hidden = true; }));
@@ -841,6 +871,7 @@ const Map_ = (() => {
   if (window.claude && window.claude.use) { tried = true; if (!await loadRec()) mode = 'live'; }
   $('#loc').hidden = mode !== 'live' || !navigator.geolocation;
   Map_.start && Map_.start(); quick(st.st); poll(); pill();
+  if (mode === 'live') setTimeout(() => autoRoutes(true), 1500);
   setInterval(poll, 1500); setInterval(pill, 1000); setInterval(() => refresh(), 10000);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) { for (const k in due) if (k !== 'status') due[k] = 0; poll(); } });
 })();
