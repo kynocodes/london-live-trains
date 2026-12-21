@@ -321,6 +321,8 @@ const lonFull = new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/London', ye
 const wall = t => { const p = Object.fromEntries(lonFull.formatToParts(t).map(x => [x.type, x.value])); return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second); };
 const local = s => { const u = Date.parse(s + (/[Z+]/.test(s) ? '' : 'Z')); return u - (wall(u) - u); };
 const mins = (t, n) => Math.floor((t - n) / 60000);
+// Minutes late as the clock shows it, so 07:48 against 07:48 is never called late.
+const lateBy = (sched, real) => sched && real ? Math.max(0, Math.floor(real / 6e4) - Math.floor(sched / 6e4)) : 0;
 
 // ---- saved choices
 const load = (k, d) => { try { return JSON.parse(localStorage.getItem('llt-' + k)) ?? d; } catch { return d; } };
@@ -433,10 +435,10 @@ function due_(t, n) { const m = mins(t, n); return m < 1 ? '<span class="in">Due
 function late(c) {
   if (c.status === 'Cancelled') return '<span class="late">Cancelled</span>';
   if (!c.dep) return '<span class="late">Delayed, no time given</span>';
-  const d = Math.round((c.dep - c.k) / 60000); return d >= 1 ? `<span class="pill num">+${d} min</span>` : '<span class="ok">On time</span>';
+  const d = lateBy(c.k, c.dep); return d >= 1 ? `<span class="pill num">+${d} min</span>` : '<span class="ok">On time</span>';
 }
 // A delayed time: the timetable time struck through, then the new one.
-const tt = (sched, real) => sched && real - sched >= 6e4 ? `<s class="num">${hm(sched)}</s> <b class="late num">${hm(real)}</b>` : `<span class="num">${hm(real)}</span>`;
+const tt = (sched, real) => lateBy(sched, real) >= 1 ? `<s class="num">${hm(sched)}</s> <b class="late num">${hm(real)}</b>` : `<span class="num">${hm(real)}</span>`;
 const bad = l => (status[l] || []).find(x => x.d !== 'Good Service');
 const xy = p => p.g ? [G[p.g].lat, G[p.g].lon] : p.lat ? [p.lat, p.lon] : null;
 const pick = (id, label, v, icon) => `<div class="pick" data-pick="${id}">${icon}<label class="vh" for="${id}">${label}</label><input id="${id}" autocomplete="off" value="${esc(v)}" placeholder="${label}"><ul hidden></ul></div>`;
@@ -468,7 +470,7 @@ function boardView() {
     h += `<section class="card"><header>${badge(o.line)}<span>${esc(o.title)}</span>${bad(o.line) ? `<span class="pill" style="margin-left:auto">${esc(bad(o.line).d)}</span>` : ''}</header>`;
     h += o.rows.slice(0, lim).map(r => {
       const tr = r.c ? trainOf(r.c) : trains.find(t => t.id === r.a.line + '|' + r.a.veh + '|' + (r.a.dest || r.a.to));
-      const isLate = r.c && r.c.dep - r.c.k >= 6e4, inn = r.c && !r.c.dep ? '<span class="in late">Late</span>' : r.c && r.c.status === 'Cancelled' ? '<span class="in late">Off</span>' : due_(r.t, n), plat = (r.c ? r.c.plat : r.plat).replace('Platform', 'Plat.');
+      const isLate = r.c && lateBy(r.c.k, r.c.dep) >= 1, inn = r.c && !r.c.dep ? '<span class="in late">Late</span>' : r.c && r.c.status === 'Cancelled' ? '<span class="in late">Off</span>' : due_(r.t, n), plat = (r.c ? r.c.plat : r.plat).replace('Platform', 'Plat.');
       return `<button class="dep" ${tr ? `data-train="${esc(tr.id)}"` : 'disabled'}><span><span class="to">${esc(r.name)}</span><br><span class="sub">${r.c ? (r.c.dep ? tt(r.c.k, r.c.dep) : `<span class="num">${hm(r.c.k)}</span>`) + ' ' + late(r.c) : `<span class="num">${hm(r.t)}</span>`}</span></span><span class="r${isLate ? ' late' : ''}">${inn}<br><span class="plat">${esc(plat)}</span></span></button>`;
     }).join('');
     if (o.rows.length > lim) h += `<button class="more" data-more="${esc(k)}">Show ${o.rows.length - lim} more</button>`;
@@ -512,7 +514,7 @@ ${(j.roads || []).filter(r => r.bad).map(r => `<div class="warn">${I.warn}<span>
   h += `<div class="chips">${[['all', 'All'], ['direct', 'Direct'], ['train', 'No buses'], ['bus', 'Bus only']].map(([k, v]) => { const c = all.filter(g => is[k](g.up[0])).length; return c || k === 'all' ? `<button data-filter="${k}" aria-pressed="${st.filter === k}">${v}</button>` : ''; }).join('')}</div>`;
   const tm = j => `${j.late >= 1 ? `<s class="num">${hm(j.sdep)}</s> <span class="late num">${hm(j.dep)}</span>` : `<span class="num">${hm(j.dep)}</span>`} to <span class="num">${hm(j.arr)}</span>`;
   const busAt = l => { const b = l && busLive[l.stop + '|' + l.route], m = b ? b.t.map(t => mins(t, n)).filter(x => x >= 0 && x < 90).slice(0, 3) : []; return m.length ? `<span class="livet">${I.live}${esc(l.route)} at the stop: ${m.map(x => x < 1 ? 'due' : x + ' min').join(', ')}</span>` : ''; };
-  const state = (j, past) => past ? (j.arrLive ? `<span class="num">Arrives ${hm(j.arrLive)}</span> ${j.arrLate >= 1 ? `<span class="pill num">+${j.arrLate}</span>` : '<span class="ok">on time</span>'}` : '<span class="sub">Departed</span>') : j.late >= 1 ? `<span class="pill num">+${j.late} min</span>` : j.live ? `<span class="livet">${I.live}On time</span>` : '<span class="sub">Timetable</span>';
+  const state = (j, past) => past ? (j.arrLive ? `<span class="num">Arrives ${hm(j.arrLive)}</span> ${j.arrLate >= 1 ? `<span class="pill num">+${j.arrLate}</span>` : '<span class="ok">on time</span>'}` : `<span class="sub">${j.arr < n ? 'Arrived' : 'Departed'}</span>`) : j.late >= 1 ? `<span class="pill num">+${j.late} min</span>` : j.live ? `<span class="livet">${I.live}On time</span>` : '<span class="sub">Timetable</span>';
   const row = (j, sel, past) => `<button class="jrow${past ? ' past' : ''}" data-j="${esc(j.id)}" aria-pressed="${j === sel}"><span><b>${tm(j)}</b><br><span class="sub">${past ? 'Left ' + Math.max(1, mins(n, j.dep)) + ' min ago' : j.towards ? 'Towards ' + esc(j.towards) : dur(j) + ' min'}</span></span><span style="text-align:right;font-size:14px"><span class="num" style="font-weight:600">${dur(j)} min</span><br>${state(j, past)}</span></button>`;
   h += all.filter(g => is[st.filter](g.up[0])).map((g, gi) => {
     const f = g.up[0], open = st.gopen === g.sig, sel = [...g.past, ...g.up].find(j => j.id === st.jopen) || f, away = mins(f.dep, n), more = g.up.slice(1), fr = ride(f)[0], fb = fr && fr.mode === 'bus' ? busAt(fr) : '';
@@ -533,7 +535,7 @@ ${open ? `<div class="all"><p>${g.past.length ? 'Just left, and coming up' : g.u
 function journey(j) {
   const legs = j.legs.map(l => { const o = l.routeOptions && l.routeOptions[0] || {}, id = o.lineIdentifier && o.lineIdentifier.id, md = l.mode.name; let path = []; try { path = JSON.parse(l.path.lineString || '[]'); } catch {}
     return { mode: md, line: LN[id] ? id : md === 'bus' ? 'bus' : '', name: md === 'walking' ? 'Walk' : md === 'cycle' ? 'Cycle' : md === 'bus' ? 'Bus ' + o.name : LN[id] ? LN[id].name : o.name || md, route: o.name || '', stop: l.departurePoint.individualStopId || l.departurePoint.naptanId || '', sarr: l.scheduledArrivalTime ? local(l.scheduledArrivalTime) : local(l.arrivalTime), dep: local(l.departureTime), sdep: l.scheduledDepartureTime ? local(l.scheduledDepartureTime) : 0, arr: local(l.arrivalTime), dur: l.duration, dist: l.distance || 0, from: (l.departurePoint.commonName || 'Start').replace(/ (Underground|Rail|DLR) Station/, ''), to: (l.arrivalPoint.commonName || 'End').replace(/ (Underground|Rail|DLR) Station/, ''), text: l.instruction.detailed || l.instruction.summary, path }; });
-  const ride = legs.filter(l => l.mode !== 'walking'), f = ride[0], dep = local(j.startDateTime), late = f && f.sdep && f.dep - f.sdep >= 6e4 ? Math.round((f.dep - f.sdep) / 6e4) : 0;
+  const ride = legs.filter(l => l.mode !== 'walking'), f = ride[0], dep = local(j.startDateTime), late = f ? lateBy(f.sdep, f.dep) : 0;
   return { id: legs.map(l => l.name + l.dep).join(), sig: ride.map(l => l.name).join('>') || 'Walk', dep, sdep: dep - late * 6e4, late, arr: local(j.arrivalDateTime), km: legs.reduce((a, l) => a + l.dist, 0) / 1000, fare: j.fare && j.fare.totalCost, legs };
 }
 function directTrains(from, by) {
@@ -543,7 +545,7 @@ function directTrains(from, by) {
   if (by) d = d.filter(x => x.b.t <= by + 6e4).slice(-8);
   return d.map(({ t: tr, a, b }) => {
     const way = Engine.between('thameslink', a.s, b.s) || [];
-    return { id: 'd' + a.k + tr.dest, sig: 'Thameslink', live: true, sdep: a.k, late: Math.max(0, Math.round((a.dep - a.k) / 6e4)), towards: nm(tr.dest), plat: a.plat, dep: a.dep, arr: b.t, legs: [{ mode: 'national-rail', line: 'thameslink', name: 'Thameslink', dep: a.dep, arr: b.t, dur: Math.round((b.t - a.dep) / 6e4), from: nm(a.s), to: nm(b.s), text: 'Thameslink towards ' + nm(tr.dest), path: way.map(i => [S[i][1], S[i][2]]) }] };
+    return { id: 'd' + a.k + tr.dest, sig: 'Thameslink', live: true, sdep: a.k, late: lateBy(a.k, a.dep), towards: nm(tr.dest), plat: a.plat, dep: a.dep, arr: b.t, legs: [{ mode: 'national-rail', line: 'thameslink', name: 'Thameslink', dep: a.dep, arr: b.t, dur: Math.round((b.t - a.dep) / 6e4), from: nm(a.s), to: nm(b.s), text: 'Thameslink towards ' + nm(tr.dest), path: way.map(i => [S[i][1], S[i][2]]) }] };
   });
 }
 // Cycling comes from TfL's planner. Driving comes from OpenStreetMap's router, with TfL's live road status on top.
@@ -579,12 +581,12 @@ const stamp = (T, is) => { const w = new Date(wall(T)).toISOString(); return '&d
 // A departed Thameslink train is still on the boards further down the line, which gives its live arrival time.
 function trace(j) {
   const leg = j.legs.find(l => l.line === 'thameslink'); if (!leg || !st.to.g) return; const to = G[st.to.g].ids;
-  for (const t of tlChains) { const b = t.stops.find(s => to.includes(s.s) && s.t && Math.abs((s.ka || s.k) - leg.sarr) < 15e4); if (b) { j.arrLive = b.t; j.arrLate = Math.max(0, Math.round((b.t - (b.ka || b.k)) / 6e4)); j.towards = nm(t.dest); return; } }
+  for (const t of tlChains) { const b = t.stops.find(s => to.includes(s.s) && s.t && Math.abs((s.ka || s.k) - leg.sarr) < 15e4); if (b) { j.arrLive = b.t; j.arrLate = lateBy(b.ka || b.k, b.t); j.towards = nm(t.dest); return; } }
 }
 function ensureBus(l) {
   const k = l.stop + '|' + l.route, b = busLive[k]; if (mode !== 'live' || !l.stop || !l.route || (b && Date.now() - b.at < 45000) || spare() < 8) return;
   busLive[k] = { at: Date.now(), t: b ? b.t : [] };
-  get('/StopPoint/' + l.stop + '/Arrivals').then(a => { busLive[k] = { at: Date.now(), t: a.filter(x => x.lineName === l.route).map(x => Date.parse(x.expectedArrival)).sort((x, y) => x - y) }; soft(); }).catch(() => {});
+  get('/StopPoint/' + l.stop + '/Arrivals').then(a => { busLive[k] = { at: Date.now(), t: [...new Map(a.filter(x => x.lineName === l.route).sort((x, y) => x.timeToStation - y.timeToStation).map(x => [x.vehicleId, Date.parse(x.expectedArrival)]).reverse()).values()].sort((x, y) => x - y) }; soft(); }).catch(() => {});
 }
 const soft = () => { const a = document.activeElement; if (a && $('#body').contains(a) && /INPUT|SELECT/.test(a.tagName)) return; if (st.tab === 'plan' && !st.sel) refresh(true); };
 function paintPlan(plan) {
